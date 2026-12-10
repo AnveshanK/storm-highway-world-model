@@ -1,12 +1,15 @@
-torch
-torchaudio
-torchvision
-yacs
+# Python >= 3.10. Install PyTorch for your CUDA version first (https://pytorch.org), e.g.
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# run.sh does all of this automatically.
+gymnasium==1.4.0
+highway-env==1.12.2
+einops
 tensorboardX
 tensorboard
-moviepy
-colorama
-einops
+yacs
 tqdm
-opencv-python
-gymnasium[atari,accept-rom-license]
+colorama
+opencv-python-headless
+pyyaml
+ruamel.yaml
+matplotlib

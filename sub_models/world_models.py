@@ -9,6 +9,7 @@ from torch.cuda.amp import autocast
 from sub_models.functions_losses import SymLogTwoHotLoss
 from sub_models.attention_blocks import get_subsequent_mask_with_batch_length, get_subsequent_mask
 from sub_models.transformer_model import StochasticTransformerKVCache
+from sub_models.gru_model import StochasticGRU
 import agents
 
 
@@ -119,11 +120,13 @@ class DistHead(nn.Module):
     '''
     Dist: abbreviation of distribution
     '''
-    def __init__(self, image_feat_dim, transformer_hidden_dim, stoch_dim) -> None:
+    def __init__(self, image_feat_dim, transformer_hidden_dim, stoch_dim, num_prior_heads=1) -> None:
         super().__init__()
         self.stoch_dim = stoch_dim
+        self.num_prior_heads = num_prior_heads
         self.post_head = nn.Linear(image_feat_dim, stoch_dim*stoch_dim)
-        self.prior_head = nn.Linear(transformer_hidden_dim, stoch_dim*stoch_dim)
+        # K independently initialised dynamics heads (K=1 is the original STORM)
+        self.prior_heads = nn.ModuleList([nn.Linear(transformer_hidden_dim, stoch_dim*stoch_dim) for _ in range(num_prior_heads)])
 
     def unimix(self, logits, mixing_ratio=0.01):
         # uniform noise mixing
@@ -138,11 +141,35 @@ class DistHead(nn.Module):
         logits = self.unimix(logits)
         return logits
 
-    def forward_prior(self, x):
-        logits = self.prior_head(x)
-        logits = rearrange(logits, "B L (K C) -> B L K C", K=self.stoch_dim)
+    def forward_prior_all(self, x):
+        '''
+        logits of every head: (H, B, L, K, C)
+        '''
+        logits = torch.stack([head(x) for head in self.prior_heads], dim=0)
+        logits = rearrange(logits, "H B L (K C) -> H B L K C", K=self.stoch_dim)
         logits = self.unimix(logits)
         return logits
+
+    def forward_prior(self, x):
+        '''
+        ensemble prior = mixture (mean of the heads' probabilities); identical to the single head when K=1
+        '''
+        logits = self.forward_prior_all(x)
+        if self.num_prior_heads == 1:
+            return logits[0]
+        return torch.log(F.softmax(logits.float(), dim=-1).mean(dim=0))
+
+    @staticmethod
+    def disagreement(all_logits):
+        '''
+        u = 1/H sum_h KL(p_h || p_mean), summed over the 32 categorical variables -> (B, L)
+        '''
+        if all_logits.shape[0] == 1:
+            return torch.zeros(all_logits.shape[1:3], device=all_logits.device)
+        log_p = F.log_softmax(all_logits.float(), dim=-1)
+        log_mean = torch.log(log_p.exp().mean(dim=0, keepdim=True))
+        kl = (log_p.exp() * (log_p - log_mean)).sum(dim=-1)  # H B L K
+        return kl.sum(dim=-1).mean(dim=0)
 
 
 class RewardDecoder(nn.Module):
@@ -215,8 +242,15 @@ class CategoricalKLDivLossWithFreeBits(nn.Module):
 
 class WorldModel(nn.Module):
     def __init__(self, in_channels, action_dim,
-                 transformer_max_length, transformer_hidden_dim, transformer_num_layers, transformer_num_heads):
+                 transformer_max_length, transformer_hidden_dim, transformer_num_layers, transformer_num_heads,
+                 sequence_model="transformer", num_dyn_heads=1, unc_penalty=0.0, unc_truncate=0.0):
         super().__init__()
+        self.sequence_model = sequence_model
+        self.num_dyn_heads = num_dyn_heads
+        # pessimism: r_hat -= unc_penalty * relu(u / mean_u - 1); truncation: terminate when u > unc_truncate * mean_u (0 = off)
+        self.unc_penalty = unc_penalty
+        self.unc_truncate = unc_truncate
+        self.register_buffer("unc_running_mean", -torch.ones(()))
         self.transformer_hidden_dim = transformer_hidden_dim
         self.final_feature_width = 4
         self.stoch_dim = 32
@@ -231,19 +265,31 @@ class WorldModel(nn.Module):
             stem_channels=32,
             final_feature_width=self.final_feature_width
         )
-        self.storm_transformer = StochasticTransformerKVCache(
-            stoch_dim=self.stoch_flattened_dim,
-            action_dim=action_dim,
-            feat_dim=transformer_hidden_dim,
-            num_layers=transformer_num_layers,
-            num_heads=transformer_num_heads,
-            max_length=transformer_max_length,
-            dropout=0.1
-        )
+        if sequence_model == "transformer":
+            self.storm_transformer = StochasticTransformerKVCache(
+                stoch_dim=self.stoch_flattened_dim,
+                action_dim=action_dim,
+                feat_dim=transformer_hidden_dim,
+                num_layers=transformer_num_layers,
+                num_heads=transformer_num_heads,
+                max_length=transformer_max_length,
+                dropout=0.1
+            )
+        elif sequence_model == "gru":
+            # name kept so the rest of the code is untouched
+            self.storm_transformer = StochasticGRU(
+                stoch_dim=self.stoch_flattened_dim,
+                action_dim=action_dim,
+                feat_dim=transformer_hidden_dim,
+                num_layers=1
+            )
+        else:
+            raise NotImplementedError(sequence_model)
         self.dist_head = DistHead(
             image_feat_dim=self.encoder.last_channels*self.final_feature_width*self.final_feature_width,
             transformer_hidden_dim=transformer_hidden_dim,
-            stoch_dim=self.stoch_dim
+            stoch_dim=self.stoch_dim,
+            num_prior_heads=num_dyn_heads
         )
         self.image_decoder = DecoderBN(
             stoch_dim=self.stoch_flattened_dim,
@@ -278,20 +324,32 @@ class WorldModel(nn.Module):
             flattened_sample = self.flatten_sample(sample)
         return flattened_sample
 
-    def calc_last_dist_feat(self, latent, action):
+    def encode_obs_logits(self, obs):
+        with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=self.use_amp):
+            embedding = self.encoder(obs)
+            post_logits = self.dist_head.forward_post(embedding)
+        return post_logits
+
+    def calc_last_dist_feat(self, latent, action, return_extra=False):
         with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=self.use_amp):
             temporal_mask = get_subsequent_mask(latent)
             dist_feat = self.storm_transformer(latent, action, temporal_mask)
             last_dist_feat = dist_feat[:, -1:]
-            prior_logits = self.dist_head.forward_prior(last_dist_feat)
+            all_prior_logits = self.dist_head.forward_prior_all(last_dist_feat)
+            prior_logits = all_prior_logits[0] if self.num_dyn_heads == 1 else torch.log(F.softmax(all_prior_logits.float(), dim=-1).mean(dim=0))
             prior_sample = self.stright_throught_gradient(prior_logits, sample_mode="random_sample")
             prior_flattened_sample = self.flatten_sample(prior_sample)
+        if return_extra:
+            uncertainty = self.dist_head.disagreement(all_prior_logits)  # B 1
+            return prior_flattened_sample, last_dist_feat, uncertainty, prior_logits
         return prior_flattened_sample, last_dist_feat
 
     def predict_next(self, last_flattened_sample, action, log_video=True):
         with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=self.use_amp):
             dist_feat = self.storm_transformer.forward_with_kv_cache(last_flattened_sample, action)
-            prior_logits = self.dist_head.forward_prior(dist_feat)
+            all_prior_logits = self.dist_head.forward_prior_all(dist_feat)
+            prior_logits = all_prior_logits[0] if self.num_dyn_heads == 1 else torch.log(F.softmax(all_prior_logits.float(), dim=-1).mean(dim=0))
+            uncertainty = self.dist_head.disagreement(all_prior_logits)
 
             # decoding
             prior_sample = self.stright_throught_gradient(prior_logits, sample_mode="random_sample")
@@ -305,7 +363,7 @@ class WorldModel(nn.Module):
             termination_hat = self.termination_decoder(dist_feat)
             termination_hat = termination_hat > 0
 
-        return obs_hat, reward_hat, termination_hat, prior_flattened_sample, dist_feat
+        return obs_hat, reward_hat, termination_hat, prior_flattened_sample, dist_feat, uncertainty
 
     def stright_throught_gradient(self, logits, sample_mode="random_sample"):
         dist = OneHotCategorical(logits=logits)
@@ -337,6 +395,7 @@ class WorldModel(nn.Module):
             self.action_buffer = torch.zeros(scalar_size, dtype=dtype, device="cuda")
             self.reward_hat_buffer = torch.zeros(scalar_size, dtype=dtype, device="cuda")
             self.termination_hat_buffer = torch.zeros(scalar_size, dtype=dtype, device="cuda")
+            self.unc_buffer = torch.zeros(scalar_size, dtype=torch.float32, device="cuda")
 
     def imagine_data(self, agent: agents.ActorCriticAgent, sample_obs, sample_action,
                      imagine_batch_size, imagine_batch_length, log_video, logger):
@@ -347,7 +406,7 @@ class WorldModel(nn.Module):
         # context
         context_latent = self.encode_obs(sample_obs)
         for i in range(sample_obs.shape[1]):  # context_length is sample_obs.shape[1]
-            last_obs_hat, last_reward_hat, last_termination_hat, last_latent, last_dist_feat = self.predict_next(
+            last_obs_hat, last_reward_hat, last_termination_hat, last_latent, last_dist_feat, _ = self.predict_next(
                 context_latent[:, i:i+1],
                 sample_action[:, i:i+1],
                 log_video=log_video
@@ -360,8 +419,9 @@ class WorldModel(nn.Module):
             action = agent.sample(torch.cat([self.latent_buffer[:, i:i+1], self.hidden_buffer[:, i:i+1]], dim=-1))
             self.action_buffer[:, i:i+1] = action
 
-            last_obs_hat, last_reward_hat, last_termination_hat, last_latent, last_dist_feat = self.predict_next(
+            last_obs_hat, last_reward_hat, last_termination_hat, last_latent, last_dist_feat, last_unc = self.predict_next(
                 self.latent_buffer[:, i:i+1], self.action_buffer[:, i:i+1], log_video=log_video)
+            self.unc_buffer[:, i:i+1] = last_unc
 
             self.latent_buffer[:, i+1:i+2] = last_latent
             self.hidden_buffer[:, i+1:i+2] = last_dist_feat
@@ -373,7 +433,23 @@ class WorldModel(nn.Module):
         if log_video:
             logger.log("Imagine/predict_video", torch.clamp(torch.cat(obs_hat_list, dim=1), 0, 1).cpu().float().detach().numpy())
 
-        return torch.cat([self.latent_buffer, self.hidden_buffer], dim=-1), self.action_buffer, self.reward_hat_buffer, self.termination_hat_buffer
+        reward_out, termination_out = self.reward_hat_buffer, self.termination_hat_buffer
+        if self.num_dyn_heads > 1:
+            unc = self.unc_buffer
+            if self.unc_running_mean.item() < 0:  # first imagination: start the running mean at the observed scale
+                self.unc_running_mean.fill_(unc.mean().clamp(min=1e-6).item())
+            self.unc_running_mean.mul_(0.99).add_(0.01*unc.mean().clamp(min=1e-6))
+            ratio = unc / self.unc_running_mean
+            if self.unc_penalty > 0:
+                reward_out = reward_out - (self.unc_penalty * F.relu(ratio - 1)).to(reward_out.dtype)
+            if self.unc_truncate > 0:
+                termination_out = torch.logical_or(termination_out.bool(), ratio > self.unc_truncate).to(termination_out.dtype)
+            if logger is not None:
+                logger.log("Imagine/uncertainty_mean", unc.mean().item())
+                logger.log("Imagine/uncertainty_ratio_max", ratio.max().item())
+                logger.log("Imagine/truncated_fraction", (ratio > self.unc_truncate).float().mean().item() if self.unc_truncate > 0 else 0.0)
+
+        return torch.cat([self.latent_buffer, self.hidden_buffer], dim=-1), self.action_buffer, reward_out, termination_out
 
     def update(self, obs, action, reward, termination, logger=None):
         self.train()
@@ -392,7 +468,8 @@ class WorldModel(nn.Module):
             # transformer
             temporal_mask = get_subsequent_mask_with_batch_length(batch_length, flattened_sample.device)
             dist_feat = self.storm_transformer(flattened_sample, action, temporal_mask)
-            prior_logits = self.dist_head.forward_prior(dist_feat)
+            all_prior_logits = self.dist_head.forward_prior_all(dist_feat)
+            prior_logits = all_prior_logits[0] if self.num_dyn_heads == 1 else torch.log(F.softmax(all_prior_logits.float(), dim=-1).mean(dim=0))
             # decoding reward and termination with dist_feat
             reward_hat = self.reward_decoder(dist_feat)
             termination_hat = self.termination_decoder(dist_feat)
@@ -402,7 +479,9 @@ class WorldModel(nn.Module):
             reward_loss = self.symlog_twohot_loss_func(reward_hat, reward)
             termination_loss = self.bce_with_logits_loss_func(termination_hat, termination)
             # dyn-rep loss
-            dynamics_loss, dynamics_real_kl_div = self.categorical_kl_div_loss(post_logits[:, 1:].detach(), prior_logits[:, :-1])
+            dyn_losses = [self.categorical_kl_div_loss(post_logits[:, 1:].detach(), all_prior_logits[h, :, :-1]) for h in range(self.num_dyn_heads)]
+            dynamics_loss = torch.stack([l for l, _ in dyn_losses]).mean()
+            dynamics_real_kl_div = torch.stack([r for _, r in dyn_losses]).mean()
             representation_loss, representation_real_kl_div = self.categorical_kl_div_loss(post_logits[:, 1:], prior_logits[:, :-1].detach())
             total_loss = reconstruction_loss + reward_loss + termination_loss + 0.5*dynamics_loss + 0.1*representation_loss
 

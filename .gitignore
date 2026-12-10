@@ -1,0 +1,20 @@
+# environments and caches
+.venv/
+__pycache__/
+*.pyc
+
+# training outputs (large): checkpoints, TensorBoard events, logs, replay episodes
+runs/
+ckpt/
+logs/
+results_*.tar.gz
+*.pth
+*.pt
+events.out.tfevents.*
+train_eps/
+eval_eps/
+
+# evaluation outputs (generated)
+evaluation/results/
+*_frames.npz
+*.mp4

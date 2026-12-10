@@ -77,6 +77,10 @@ def load_config(config_path):
     conf.Models.WorldModel.TransformerHiddenDim = 0
     conf.Models.WorldModel.TransformerNumLayers = 0
     conf.Models.WorldModel.TransformerNumHeads = 0
+    conf.Models.WorldModel.SequenceModel = "transformer"  # transformer | gru
+    conf.Models.WorldModel.NumDynHeads = 1  # >1 = dynamics-head ensemble (our ablation)
+    conf.Models.WorldModel.UncPenalty = 0.0
+    conf.Models.WorldModel.UncTruncate = 0.0
 
     conf.Models.Agent = CN()
     conf.Models.Agent.NumLayers = 0

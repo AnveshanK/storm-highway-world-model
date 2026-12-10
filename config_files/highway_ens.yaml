@@ -20,7 +20,7 @@ JointTrainAgent:
   TrainDynamicsEverySteps: 1
   TrainAgentEverySteps: 1
   UseDemonstration: False
-  SaveEverySteps: 2500
+  SaveEverySteps: 10000
 
 Models:
   WorldModel:
@@ -29,6 +29,8 @@ Models:
     TransformerHiddenDim: 512
     TransformerNumLayers: 2
     TransformerNumHeads: 8
+    NumDynHeads: 5
+    UncPenalty: 0.1
 
   Agent:
     NumLayers: 2

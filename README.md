@@ -1,0 +1,103 @@
+# STORM on Highway Driving: Transformer World Models under a Traffic Shift
+
+Course project (Reinforcement Learning) built on **STORM: Efficient Stochastic Transformer based World Models for Reinforcement Learning** (Zhang et al., NeurIPS 2023, [arXiv:2310.09615](https://arxiv.org/abs/2310.09615)).
+
+We apply STORM to **autonomous highway driving from pixels** ([highway-env](https://github.com/Farama-Foundation/HighwayEnv)), where traffic switches from **light (10 cars)** to **dense (50 cars)** halfway through training, and compare it with **DreamerV3** and with a **GRU version of STORM**. As an ablation we add a **dynamics-head ensemble** that measures the uncertainty of the world model's imagination.
+
+**Team:** Anveshan Khanna · Krishna Shukla · Ramneek Uttam · Sahil Nain
+
+---
+
+## Credits and licences
+
+- **STORM**: this repository is built on the authors' official code, [github.com/weipu-zhang/STORM](https://github.com/weipu-zhang/STORM). Its full commit history is kept underneath our changes. All credit for the original method and code goes to Weipu Zhang, Gang Wang, Jian Sun, Yetian Yuan and Gao Huang. The upstream repository does not specify a licence; their code is included here for academic, non-commercial use with attribution.
+- **DreamerV3 baseline**: `dreamerv3/` is [dreamerv3-torch](https://github.com/NM512/dreamerv3-torch) by NM512, a PyTorch reimplementation of DreamerV3 (Hafner et al., 2023), under the MIT licence (see `dreamerv3/LICENSE`). We only added a highway-env adapter and config.
+- **highway-env** by the Farama Foundation (MIT), used as an installed package.
+
+## What we added
+
+| Change | Files |
+|---|---|
+| Highway-env pixel environment (64×64 RGB, 5 meta-actions) with a light → dense traffic shift and per-episode logging, shared by every method | `highway_wrapper.py`, `dreamerv3/envs/highway.py` |
+| **Ablation: ensemble of K = 5 dynamics heads.** Disagreement u = mean KL(p_k ‖ p̄) measures uncertainty; imagined reward is lowered by α·max(0, u/ū − 1) | `sub_models/world_models.py`, `config_files/highway_ens.yaml` |
+| **STORM with GRU**: identical STORM with only the Transformer replaced by a GRU (isolates the sequence model) | `sub_models/gru_model.py`, `config_files/highway_gru.yaml` |
+| Training on highway-env, traffic-shift schedule, logging of real prediction error and uncertainty | `train.py`, `utils.py` |
+| One-command launcher for the 4 runs (creates a venv, picks the right CUDA build) | `run.sh` |
+| Inference / evaluation of all 4 agents on unseen traffic, and the report figures | `evaluation/` |
+
+## The 4 runs
+
+Same budget for every run: **102,000 real environment steps**, one world-model update and one actor-critic update per real step, no demonstrations, light traffic until step 50,000 and dense traffic afterwards.
+
+| Command | Run | Method | GPU used · time |
+|---|---|---|---|
+| `./run.sh run1` | run1-base | STORM (Transformer) | RTX 5060 Ti · 7.2 h |
+| `./run.sh run2` | run2-ens | STORM + 5-head ensemble (our ablation) | RTX 5090 · 4.5 h |
+| `./run.sh run3` | run3-gru | STORM with GRU | RTX 5090 · 4.1 h |
+| `./run.sh run4` | run4-dreamer | DreamerV3 (dreamerv3-torch) | RTX 5090 · 5.3 h |
+
+`./run.sh runN test` does a 5–10 minute check first. The first call creates `.venv` and installs everything (needs an NVIDIA GPU, Python ≥ 3.10 and internet). Outputs go to `runs/<run>/` (episode log, TensorBoard, DreamerV3 checkpoints), `ckpt/<run>/` (STORM checkpoints every 10k steps) and `logs/`. A `results_<run>.tar.gz` is packed at the end, so runs can be done on different machines and extracted into this folder afterwards.
+
+## Inference (evaluation of trained agents)
+
+Frozen checkpoints drive unseen traffic layouts (seeds never used in training), identical for every method. Each agent takes its most likely action and acts on the encoding of the frame it currently observes.
+
+```bash
+source .venv/bin/activate
+# end of the light-traffic phase
+python evaluation/eval_policies.py --greedy --act_on posterior --step 50000  --traffic light --episodes 300
+# final checkpoints in dense traffic
+python evaluation/eval_policies.py --greedy --act_on posterior --step 100000 --traffic dense --episodes 300
+```
+
+Results are written to `evaluation/results/` (one JSON per method with return, length, crash and mean speed per episode). Our results are in `evaluation/results_300/`.
+
+## Results
+
+**300 unseen episodes per method** (light: 50k checkpoint, dense: final checkpoint):
+
+| Method | Light: return ↑ | Light: crash % ↓ | Dense: return ↑ | Dense: crash % ↓ |
+|---|---|---|---|---|
+| **STORM** | **29.0** | **4.0%** | 10.6 | 81.0% |
+| STORM + ensemble (ours) | 28.6 | 5.0% | **10.9** | **77.0%** |
+| STORM with GRU | 28.1 | 7.3% | 9.4 | 83.7% |
+| DreamerV3 | 26.0 | 5.7% | 10.5 | 79.7% |
+
+**World-model quality** (one-step prediction error KL(real latent ‖ predicted) during training, lower is better): Transformer vs GRU is 13.6 vs 18.2 in light traffic and 33 vs 43 in dense traffic. The ensemble's disagreement rises **3.5×** when traffic switches from light to dense.
+
+![training return](evaluation/figures/learning_return.png)
+![prediction error](evaluation/figures/prediction_error.png)
+![ensemble uncertainty](evaluation/figures/uncertainty.png)
+
+Regenerate the figures from the training logs in `results/`:
+
+```bash
+python evaluation/make_plots.py
+```
+
+## Repository layout
+
+```
+train.py, agents.py, utils.py, replay_buffer.py, env_wrapper.py   STORM training (upstream + our changes)
+sub_models/        world model, Transformer, GRU variant, ensemble heads, losses
+highway_wrapper.py highway-env pixel environment + traffic shift
+config_files/      highway_base / highway_ens / highway_gru
+dreamerv3/         dreamerv3-torch baseline (MIT) + highway adapter
+run.sh             launcher for run1..run4
+evaluation/        inference (eval_policies.py), plots (make_plots.py), figures, 300-episode results
+results/           per-run training logs (episodes.csv, real_step_log.npz, DreamerV3 metrics.jsonl)
+```
+
+Checkpoints (≈ 0.7–1 GB per run) are not stored in the repository.
+
+## Citation
+
+```bibtex
+@inproceedings{zhang2023storm,
+  title     = {{STORM}: Efficient Stochastic Transformer based World Models for Reinforcement Learning},
+  author    = {Zhang, Weipu and Wang, Gang and Sun, Jian and Yuan, Yetian and Huang, Gao},
+  booktitle = {Advances in Neural Information Processing Systems},
+  volume    = {36},
+  year      = {2023}
+}
+```
