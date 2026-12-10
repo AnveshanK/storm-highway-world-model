@@ -10,7 +10,7 @@ We apply STORM to **autonomous highway driving from pixels** ([highway-env](http
 
 ## Credits and licences
 
-- **STORM**: this repository is built on the authors' official code, [github.com/weipu-zhang/STORM](https://github.com/weipu-zhang/STORM). Its full commit history is kept underneath our changes. All credit for the original method and code goes to Weipu Zhang, Gang Wang, Jian Sun, Yetian Yuan and Gao Huang. The upstream repository does not specify a licence; their code is included here for academic, non-commercial use with attribution.
+- **STORM**: this repository was created from a clone of the authors' official repository, [github.com/weipu-zhang/STORM](https://github.com/weipu-zhang/STORM) (commit `e8be598`), with its full commit history preserved. Everything after `e8be598` is our work (see `git diff e8be598`). All credit for the original method and code goes to Weipu Zhang, Gang Wang, Jian Sun, Yetian Yuan and Gao Huang. The upstream repository does not specify a licence; their code is included here for academic, non-commercial use with attribution.
 - **DreamerV3 baseline**: `dreamerv3/` is [dreamerv3-torch](https://github.com/NM512/dreamerv3-torch) by NM512, a PyTorch reimplementation of DreamerV3 (Hafner et al., 2023), under the MIT licence (see `dreamerv3/LICENSE`). We only added a highway-env adapter and config.
 - **highway-env** by the Farama Foundation (MIT), used as an installed package.
 
@@ -49,6 +49,8 @@ python evaluation/eval_policies.py --greedy --act_on posterior --step 50000  --t
 # final checkpoints in dense traffic
 python evaluation/eval_policies.py --greedy --act_on posterior --step 100000 --traffic dense --episodes 300
 ```
+
+**Decision rule.** The original STORM code chooses each action from the world model's prediction of the current frame (`--act_on prior`, the default). DreamerV3 encodes the frame it actually observes. For a like-for-like comparison we evaluate every agent on the observed frame (`--act_on posterior`). Training is unchanged.
 
 Results are written to `evaluation/results/` (one JSON per method with return, length, crash and mean speed per episode). Our results are in `evaluation/results_300/`.
 
