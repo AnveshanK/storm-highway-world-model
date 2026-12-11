@@ -55,12 +55,26 @@ Same budget for every run: **102,000 real environment steps**, one world-model u
 
 `./run.sh runN test` does a 5–10 minute check first. The first call creates `.venv` and installs everything (needs an NVIDIA GPU, Python ≥ 3.10 and internet). Outputs go to `runs/<run>/` (episode log, TensorBoard, DreamerV3 checkpoints), `ckpt/<run>/` (STORM checkpoints every 10k steps) and `logs/`. A `results_<run>.tar.gz` is packed at the end, so runs can be done on different machines and extracted into this folder afterwards.
 
+## Trained checkpoints
+
+`checkpoints/` holds the trained models of all 4 runs that the evaluation uses: the end of the light-traffic phase (50k steps) and the final model (100k steps). Total size about 600 MB.
+
+```
+checkpoints/ckpt/run1-base/   world_model_{50000,100000}.pth, agent_{50000,100000}.pth   STORM
+checkpoints/ckpt/run2-ens/    same files                                                 STORM + ensemble
+checkpoints/ckpt/run3-gru/    same files                                                 STORM with GRU
+checkpoints/runs/run4-dreamer/ ckpt_{50000,100000}.pt                                    DreamerV3
+checkpoints/SHA256SUMS        file hashes (check with: cd checkpoints && sha256sum -c SHA256SUMS)
+```
+
+The other checkpoints saved during training (every 10k steps) are not included, to keep the repository small.
+
 ## Inference (evaluation of trained agents)
 
-Frozen checkpoints drive unseen traffic layouts (seeds never used in training), identical for every method. Each agent takes its most likely action and acts on the encoding of the frame it currently observes.
+Frozen checkpoints drive unseen traffic layouts (seeds never used in training), identical for every method. Each agent takes its most likely action and acts on the encoding of the frame it currently observes. Without training anything, the commands below use `checkpoints/`; after your own training they use your `ckpt/` and `runs/` (or pass `--results <folder>`).
 
 ```bash
-source .venv/bin/activate
+source .venv/bin/activate        # created by ./run.sh or scripts/setup_env.sh (conda activate storm if setup_env.sh used conda)
 # end of the light-traffic phase
 python evaluation/eval_policies.py --greedy --act_on posterior --step 50000  --traffic light --episodes 300
 # final checkpoints in dense traffic
@@ -69,7 +83,7 @@ python evaluation/eval_policies.py --greedy --act_on posterior --step 100000 --t
 
 **Decision rule.** The original STORM code chooses each action from the world model's prediction of the current frame (`--act_on prior`, the default). DreamerV3 encodes the frame it actually observes. For a like-for-like comparison we evaluate every agent on the observed frame (`--act_on posterior`). Training is unchanged.
 
-Results are written to `evaluation/results/` (one JSON per method with return, length, crash and mean speed per episode). Our results are in `evaluation/results_300/`.
+Results are written to `evaluation/results/` (one JSON per method with return, length, crash and mean speed per episode). Our results are in `evaluation/results_300/`. GPU computation is not bit-exact between runs, so a re-run can differ in individual episodes; the averages over 300 episodes agree within normal variation.
 
 ## Results
 
@@ -96,7 +110,14 @@ python evaluation/make_plots.py
 
 ## Demo video
 
-`evaluation/demo/storm_highway_demo.mp4` (66 s) shows trained agents side by side on the same unseen traffic: STORM vs STORM with GRU (light), STORM vs DreamerV3 (light), and STORM vs STORM + ensemble (dense). The frames were recorded with `eval_policies.py --keep_frames` and are in `evaluation/video_clips/`. Each segment card shows that pair's 300-episode result; the episodes shown were chosen to illustrate it. To rebuild the video:
+`evaluation/demo/storm_highway_demo.mp4` (66 s) shows trained agents side by side on the same unseen traffic: STORM vs STORM with GRU (light), STORM vs DreamerV3 (light), and STORM vs STORM + ensemble (dense). The frames are in `evaluation/video_clips/` and were recorded with:
+
+```bash
+python evaluation/eval_policies.py --greedy --act_on posterior --methods storm gru dreamer --episodes 60 --keep_frames 60 --step 50000 --traffic light --out evaluation/video_clips/out_video
+python evaluation/eval_policies.py --greedy --act_on posterior --methods storm ens --episodes 60 --keep_frames 60 --step 100000 --traffic dense --out evaluation/video_clips/out_video
+python evaluation/eval_policies.py --greedy --act_on posterior --methods storm gru --episodes 200 --keep_frames 200 --step 50000 --traffic light --out evaluation/video_clips/out_video_gru
+```
+ Each segment card shows that pair's 300-episode result; the episodes shown were chosen to illustrate it. The committed clips are the recordings used in the video. To rebuild the video:
 
 ```bash
 python evaluation/make_demo_v2.py
@@ -115,9 +136,8 @@ scripts/           environment setup and parallel launcher for all experiments
 evaluation/        inference (eval_policies.py), plots (make_plots.py), figures, 300-episode results,
                    demo video (make_demo_v2.py, video_clips/, demo/)
 results/           per-run training logs (episodes.csv, real_step_log.npz, DreamerV3 metrics.jsonl)
+checkpoints/       trained 50k and 100k models of the 4 runs (used by the evaluation)
 ```
-
-Checkpoints (≈ 0.7–1 GB per run) are not stored in the repository.
 
 ## Citation
 

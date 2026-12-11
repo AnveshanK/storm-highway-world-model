@@ -4,12 +4,15 @@ __pycache__/
 *.pyc
 
 # training outputs (large): checkpoints, TensorBoard events, logs, replay episodes
-runs/
-ckpt/
+/runs/
+/ckpt/
 logs/
 results_*.tar.gz
 *.pth
 *.pt
+# except our trained checkpoints used for evaluation
+!checkpoints/**/*.pth
+!checkpoints/**/*.pt
 events.out.tfevents.*
 train_eps/
 eval_eps/

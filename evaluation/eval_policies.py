@@ -2,13 +2,11 @@
 Evaluate trained checkpoints of all four runs on the SAME fixed, unseen highway-env seeds and save
 per-episode stats (+ rendered frames for the demo video).
 
-Each method uses its own native evaluation protocol:
-  STORM variants: action sampled from the policy, context carried across episodes (as in train.py/eval.py)
-  DreamerV3:      actor mode (its eval mode), recurrent state reset at the start of each episode
-
-usage (from the repository root, after training or after extracting the results archives here):
+usage (from the repository root):
   python evaluation/eval_policies.py --greedy --act_on posterior --step 50000 --traffic light --episodes 300
-Checkpoints are read from ckpt/<run>/ (STORM variants) and runs/run4-dreamer/ (DreamerV3).
+Checkpoints are read from <results>/ckpt/<run>/ (STORM variants) and <results>/runs/run4-dreamer/ (DreamerV3).
+By default <results> is the repository root if you trained there (ckpt/ exists), otherwise checkpoints/,
+which holds our trained 50k and 100k checkpoints.
 '''
 import argparse
 import json
@@ -149,7 +147,8 @@ def dreamer_policy(results, step):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--results", default=str(ROOT), help="folder containing ckpt/ and runs/")
+    p.add_argument("--results", default=str(ROOT if (ROOT / "ckpt" / "run1-base").exists() else ROOT / "checkpoints"),
+                   help="folder containing ckpt/ and runs/ (default: repo root after training, else checkpoints/)")
     p.add_argument("--step", type=int, default=50000)
     p.add_argument("--traffic", default="light")
     p.add_argument("--episodes", type=int, default=100)
