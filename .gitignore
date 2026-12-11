@@ -16,5 +16,3 @@ eval_eps/
 
 # evaluation outputs (generated)
 evaluation/results/
-*_frames.npz
-*.mp4

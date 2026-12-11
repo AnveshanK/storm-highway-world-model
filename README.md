@@ -23,7 +23,24 @@ We apply STORM to **autonomous highway driving from pixels** ([highway-env](http
 | **STORM with GRU**: identical STORM with only the Transformer replaced by a GRU (isolates the sequence model) | `sub_models/gru_model.py`, `config_files/highway_gru.yaml` |
 | Training on highway-env, traffic-shift schedule, logging of real prediction error and uncertainty | `train.py`, `utils.py` |
 | One-command launcher for the 4 runs (creates a venv, picks the right CUDA build) | `run.sh` |
+| Environment setup, and a launcher that trains all experiments in parallel on the available GPUs | `scripts/setup_env.sh`, `scripts/run_all.sh` |
 | Inference / evaluation of all 4 agents on unseen traffic, and the report figures | `evaluation/` |
+| Side-by-side demo video of trained agents (recorded episodes + video scripts) | `evaluation/make_demo_v2.py`, `evaluation/video_clips/`, `evaluation/demo/` |
+
+### Where the ablation is implemented (changes to the STORM code)
+
+The ensemble is switched on by `NumDynHeads: 5` and `UncPenalty: 0.1` in `config_files/highway_ens.yaml`; with `NumDynHeads: 1` the code is the original STORM. Run `git diff e8be598 -- sub_models/world_models.py train.py` to see every changed line.
+
+| What | Where |
+|---|---|
+| K dynamics (prior) heads instead of one, each a separate linear layer on the Transformer output | `sub_models/world_models.py`: `DistHead.__init__` (`self.prior_heads`) and `DistHead.forward_prior_all` |
+| Ensemble prediction = mean of the heads' probabilities | `DistHead.forward_prior`, and in `WorldModel.calc_last_dist_feat` / `predict_next` / `update` |
+| Uncertainty u = mean over heads of KL(p_k ‖ p̄) | `DistHead.disagreement` |
+| Each head trained with its own dynamics loss (averaged) | `WorldModel.update` (`dyn_losses`) |
+| Uncertainty recorded at every imagined step | `WorldModel.imagine_data` (`self.unc_buffer`) |
+| Pessimism: imagined reward r̂ − α·max(0, u/ū − 1), with ū a running mean | end of `WorldModel.imagine_data` (`unc_running_mean`, `unc_penalty`) |
+| Config options passed to the world model | `train.py` (`num_dyn_heads`, `unc_penalty`, `unc_truncate`) |
+| Uncertainty and real prediction error logged at every real step (for the 3.5× plot) | `train.py` (`real_log`) → `results/run2-ens/real_step_log.npz` |
 
 ## The 4 runs
 
@@ -77,6 +94,14 @@ Regenerate the figures from the training logs in `results/`:
 python evaluation/make_plots.py
 ```
 
+## Demo video
+
+`evaluation/demo/storm_highway_demo.mp4` (66 s) shows trained agents side by side on the same unseen traffic: STORM vs STORM with GRU (light), STORM vs DreamerV3 (light), and STORM vs STORM + ensemble (dense). The frames were recorded with `eval_policies.py --keep_frames` and are in `evaluation/video_clips/`. Each segment card shows that pair's 300-episode result; the episodes shown were chosen to illustrate it. To rebuild the video:
+
+```bash
+python evaluation/make_demo_v2.py
+```
+
 ## Repository layout
 
 ```
@@ -86,7 +111,9 @@ highway_wrapper.py highway-env pixel environment + traffic shift
 config_files/      highway_base / highway_ens / highway_gru
 dreamerv3/         dreamerv3-torch baseline (MIT) + highway adapter
 run.sh             launcher for run1..run4
-evaluation/        inference (eval_policies.py), plots (make_plots.py), figures, 300-episode results
+scripts/           environment setup and parallel launcher for all experiments
+evaluation/        inference (eval_policies.py), plots (make_plots.py), figures, 300-episode results,
+                   demo video (make_demo_v2.py, video_clips/, demo/)
 results/           per-run training logs (episodes.csv, real_step_log.npz, DreamerV3 metrics.jsonl)
 ```
 
